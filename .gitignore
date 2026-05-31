@@ -1,0 +1,23 @@
+@"
+# Terraform
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.backup
+*.tfplan
+
+# Secrets
+.env
+
+# LocalStack data
+localstack_data/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+.DS_Store
+
+# Logs
+*.log
+"@ | Out-File -FilePath .gitignore -Encoding utf8

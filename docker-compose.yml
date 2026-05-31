@@ -1,0 +1,151 @@
+# =============================================================================
+# Zero-Downtime Multi-Region Disaster Recovery Pipeline
+# File: docker-compose.yml
+# =============================================================================
+#
+# WHAT THIS FILE DOES:
+#   Boots a LocalStack container that emulates the following AWS services
+#   simultaneously for BOTH us-east-1 (primary) and us-west-2 (DR) regions,
+#   all running locally at zero cost:
+#
+#   - Route 53         (Global DNS with failover routing policies)
+#   - S3               (Cross-region replication source + destination buckets)
+#   - RDS              (Primary PostgreSQL + cross-region read replica)
+#   - CloudWatch       (Health check alarms + metric monitoring)
+#   - IAM              (Replication roles and policies)
+#   - SNS              (Alerting plane for CloudWatch alarm notifications)
+#   - EC2              (Simulated load balancer endpoint targets)
+#
+# LocalStack runs a single container that internally routes requests to the
+# correct simulated regional endpoint based on the AWS_DEFAULT_REGION header
+# or the endpoint URL path. Our Terraform provider aliases point to the same
+# LocalStack port but with different region configurations.
+#
+# USAGE:
+#   docker compose up -d
+#   cd terraform && terraform init && terraform apply -auto-approve
+#   docker compose down (stop)
+#   docker compose down -v (stop + wipe all state)
+#
+# =============================================================================
+
+services:
+
+  # ===========================================================================
+  # LOCALSTACK — AWS Cloud Service Emulator
+  # ===========================================================================
+  # LocalStack Pro supports all services used in this DR pipeline.
+  # The Community edition (used here) supports S3, IAM, CloudWatch,
+  # Route53, SNS, and SQS — sufficient for full DR pipeline simulation.
+
+  localstack:
+    image: localstack/localstack:3.4.0
+    container_name: dr-localstack
+    ports:
+      # Main gateway port — all AWS API calls route through here
+      - "4566:4566"
+      # LocalStack Web UI (http://localhost:4566/_localstack/health)
+      - "4510-4559:4510-4559"
+    environment:
+      # Services to enable — all required for the DR pipeline
+      SERVICES: s3,rds,route53,cloudwatch,iam,sns,ec2,ssm
+
+      # Enable debug logging for visibility during local testing
+      DEBUG: 1
+
+      # Persist LocalStack state between container restarts
+      # State is stored in the localstack_data volume
+      PERSISTENCE: 1
+
+      # Default region (primary) — Terraform aliases handle multi-region
+      DEFAULT_REGION: us-east-1
+
+      # Disable SSL for local development (Terraform uses HTTP endpoints)
+      DISABLE_EVENTS: 0
+
+      # Allow Terraform to access LocalStack without real AWS credentials
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+
+      # Enable the LocalStack DNS server for Route 53 simulation
+      DNS_ADDRESS: 0.0.0.0
+
+      # Hostname to use for service endpoints
+      LOCALSTACK_HOST: localhost
+
+      # Enable detailed request/response logging
+      LS_LOG: warn
+
+    volumes:
+      # Persist LocalStack state (S3 objects, RDS state, Route53 zones)
+      - localstack_data:/var/lib/localstack
+
+      # Mount Docker socket so LocalStack can spawn auxiliary containers
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    networks:
+      - dr_network
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health | grep -q '\"s3\": \"available\"' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+
+    restart: unless-stopped
+
+  # ===========================================================================
+  # TERRAFORM RUNNER — Automated IaC Execution Container
+  # ===========================================================================
+  # Optional: runs terraform init + apply automatically after LocalStack starts.
+  # Comment out if you prefer to run Terraform manually from your host machine.
+
+  terraform-apply:
+    image: hashicorp/terraform:1.8.0
+    container_name: dr-terraform
+    working_dir: /workspace/terraform
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      # Tell Terraform to use LocalStack endpoints
+      TF_VAR_localstack_endpoint: http://localstack:4566
+    volumes:
+      # Mount the entire project into the container
+      - .:/workspace
+    command: >
+      sh -c "
+        echo '=== Waiting for LocalStack to be ready ===' &&
+        sleep 15 &&
+        echo '=== Running terraform init ===' &&
+        terraform init &&
+        echo '=== Running terraform apply ===' &&
+        terraform apply -auto-approve &&
+        echo '=== Terraform apply complete ==='
+      "
+    depends_on:
+      localstack:
+        condition: service_healthy
+    networks:
+      - dr_network
+    # This container exits after apply completes — that is intentional
+    restart: "no"
+
+# =============================================================================
+# VOLUMES
+# =============================================================================
+
+volumes:
+  localstack_data:
+    name: dr_localstack_data
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+
+networks:
+  dr_network:
+    name: dr_pipeline_network
+    driver: bridge
